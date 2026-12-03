@@ -677,7 +677,7 @@ def render_index(listed, base):
             f'{sections}</body>')
 
 
-def make_server(www, base, port):
+def make_server(www, base, port, *, managed=False, read_only=False):
     class Handler(http.server.SimpleHTTPRequestHandler):
         def __init__(self, *args, **kw):
             super().__init__(*args, directory=str(www), **kw)
@@ -687,6 +687,8 @@ def make_server(www, base, port):
             self.send_response(200)
             self.send_header('Content-Type', kind)
             self.send_header('Cache-Control', 'no-store')
+            if managed and self.path == '/healthz':
+                self.send_header('X-OTA-Server', 'managed')
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -701,8 +703,10 @@ def make_server(www, base, port):
                 return self.send_body('ota-install', 'text/plain')
             if route in ('/', '/index.html'):
                 with shelf_lock(www):
-                    prune(www, time.time())
-                    page = render_index(entries(www), base)
+                    now = time.time()
+                    if not read_only:
+                        prune(www, now)
+                    page = render_index([entry for entry in entries(www) if entry['expires'] > now], base)
                 return self.send_body(page, 'text/html; charset=utf-8')
             return super().do_GET()
 
@@ -765,11 +769,142 @@ def tailnet_base(tailscale, https_port):
     return f'https://{host}' + ('' if https_port == '443' else f':{https_port}') + PATH
 
 
+def managed_ready(base):
+    try:
+        with urllib.request.urlopen(f'{base}/healthz', timeout=2) as response:
+            return response.read() == b'ota-install' and response.headers.get('X-OTA-Server') == 'managed'
+    except OSError:
+        return False
+
+
+def wait_ready(check, target):
+    for _ in range(20):
+        if check(target):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def route_port(config):
+    status = json.loads(subprocess.check_output([config['tailscale'], 'serve', 'status', '--json']))
+    site = config['base'].split('/')[2].split(':')[0] + ':' + config['https_port']
+    handler = status.get('Web', {}).get(site, {}).get('Handlers', {}).get(PATH)
+    if handler is None:
+        return None
+    match = re.fullmatch(r'http://127\.0\.0\.1:([0-9]+)', handler.get('Proxy', ''))
+    if not match:
+        raise RuntimeError('The install route has an unknown owner')
+    return int(match[1])
+
+
+def route_install(config, port):
+    target = f'http://127.0.0.1:{port}' if port is not None else 'off'
+    args = [config['tailscale'], 'serve']
+    if port is not None:
+        args.append('--bg')
+    subprocess.run([*args, f"--https={config['https_port']}", '--set-path', PATH, target],
+                   check=True, capture_output=True)
+
+
+def write_config(path, config):
+    staged = path.with_suffix('.tmp')
+    staged.write_text(json.dumps(config))
+    staged.replace(path)
+
+
+def promote_managed(config):
+    current = STATE / 'config.json'
+    backup = STATE / 'legacy-config.json'
+    previous = json.loads(current.read_text()) if current.exists() else {}
+    actual = route_port(config)
+    if actual not in (None, config['port'], previous.get('port')):
+        raise RuntimeError('The install route changed outside the OTA publisher')
+    if previous and not previous.get('managed') and not backup.exists():
+        write_config(backup, previous)
+    try:
+        if actual != config['port']:
+            route_install(config, config['port'])
+        if not wait_ready(managed_ready, config['base']):
+            raise RuntimeError('The managed install route did not become healthy')
+        write_config(current, dict(config, managed=True))
+    except (OSError, RuntimeError, subprocess.CalledProcessError):
+        if actual != config['port']:
+            route_install(config, actual)
+        raise
+    return backup.exists()
+
+
+def start_legacy(port):
+    if healthy(port):
+        return
+    subprocess.run(['/bin/launchctl', 'remove', LABEL], capture_output=True)
+    log = str(STATE / 'server.log')
+    subprocess.run(['/bin/launchctl', 'submit', '-l', LABEL, '-o', log, '-e', log, '--',
+                    sys.executable, str(STATE / 'ota-install.py'), 'serve'], check=True)
+    if not wait_ready(healthy, port):
+        raise RuntimeError(f'The legacy install page did not start; see {log}')
+
+
+def restore_legacy():
+    current = STATE / 'config.json'
+    managed = json.loads(current.read_text())
+    old = json.loads((STATE / 'legacy-config.json').read_text())
+    actual = route_port(managed)
+    if actual != managed['port'] or not managed.get('managed'):
+        raise RuntimeError('The managed job does not own the install route')
+    if not healthy(old['port']):
+        # The old script reads config.json, so restore its config before launching it.
+        write_config(current, old)
+        try:
+            start_legacy(old['port'])
+        except (OSError, RuntimeError, subprocess.CalledProcessError):
+            write_config(current, managed)
+            raise
+    try:
+        route_install(old, old['port'])
+        write_config(current, old)
+    except (OSError, subprocess.CalledProcessError):
+        write_config(current, managed)
+        route_install(managed, managed['port'])
+        raise
+
+
+def serve_managed(config, publish):
+    www = STATE / 'www'
+    STATE.mkdir(parents=True, exist_ok=True)
+    server = make_server(www, config['base'], config['port'], managed=True, read_only=not publish)
+    try:
+        if not publish:
+            return server.serve_forever()
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with shelf_lock(www):
+                legacy = promote_managed(config)
+                if legacy:
+                    old = json.loads((STATE / 'legacy-config.json').read_text())
+                    removed = subprocess.run(['/bin/launchctl', 'remove', LABEL], capture_output=True)
+                    if removed.returncode and healthy(old['port']):
+                        restore_legacy()
+                        raise RuntimeError('The legacy install job could not be retired; restored its route')
+            while True:
+                time.sleep(600)
+                with shelf_lock(www):
+                    prune(www, time.time())
+        finally:
+            server.shutdown()
+            thread.join()
+    finally:
+        server.server_close()
+
+
 def ensure_page(tailscale, https_port, base):
     """Start the page server if it is not running and route /install to it."""
     config_file = STATE / 'config.json'
     config = json.loads(config_file.read_text()) if config_file.exists() else {}
     if not healthy(config.get('port', 0)):
+        if config.get('managed'):
+            raise RuntimeError('The managed OTA server is unavailable')
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
             port = s.getsockname()[1]
@@ -801,6 +936,19 @@ def ensure_page(tailscale, https_port, base):
 def main(argv):
     if argv[1:2] == ['serve']:
         return serve(json.loads((STATE / 'config.json').read_text()))
+    if argv[1:2] == ['serve-managed']:
+        parser = argparse.ArgumentParser()
+        parser.add_argument('--port', type=int, required=True)
+        parser.add_argument('--publish-route', action='store_true')
+        parser.add_argument('--tailscale', required=True)
+        parser.add_argument('--https-port', default='443')
+        options = parser.parse_args(argv[2:])
+        config = {'port': options.port, 'tailscale': options.tailscale, 'https_port': options.https_port,
+                  'base': tailnet_base(options.tailscale, options.https_port)}
+        return serve_managed(config, options.publish_route)
+    if argv[1:] == ['restore-legacy']:
+        with shelf_lock(STATE / 'www'):
+            return restore_legacy()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('ipa', type=Path, nargs='?')
     parser.add_argument('--retain-until', type=configured_expiry, metavar='SIGNING-EXPIRY')

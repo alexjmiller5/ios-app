@@ -2,6 +2,7 @@ import argparse
 import contextlib
 import importlib.util
 import io
+import json
 import plistlib
 import tempfile
 import threading
@@ -144,6 +145,56 @@ class ShelfTests(unittest.TestCase):
 
 
 class ServerTests(unittest.TestCase):
+    def test_managed_listener_identifies_its_own_health(self):
+        ota = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            www = Path(tmp) / 'www'
+            www.mkdir()
+            server = ota.make_server(www, 'https://host.example.ts.net/install', 0, managed=True)
+            worker = threading.Thread(target=server.serve_forever, daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(ota.managed_ready(f'http://127.0.0.1:{server.server_address[1]}'))
+                self.assertFalse((Path(tmp) / 'config.json').exists())
+            finally:
+                server.shutdown()
+                worker.join()
+                server.server_close()
+
+    def test_failed_cutover_restores_the_previous_target(self):
+        ota = load()
+        old = {'port': 51632, 'base': 'https://host.example.ts.net/install',
+               'tailscale': 'tailscale', 'https_port': '443'}
+        new = dict(old, port=51633)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ota, 'STATE', Path(tmp)):
+            config = Path(tmp) / 'config.json'
+            config.write_text(json.dumps(old))
+            with patch.object(ota, 'route_port', return_value=51632), \
+                 patch.object(ota, 'route_install') as route, \
+                 patch.object(ota, 'wait_ready', return_value=False):
+                with self.assertRaises(RuntimeError):
+                    ota.promote_managed(new)
+            self.assertEqual([call.args[1] for call in route.call_args_list], [51633, 51632])
+            self.assertEqual(json.loads(config.read_text()), old)
+
+    def test_successful_cutover_preserves_exact_rollback_target(self):
+        ota = load()
+        old = {'port': 51632, 'base': 'https://host.example.ts.net/install',
+               'tailscale': 'tailscale', 'https_port': '443'}
+        new = dict(old, port=51633)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ota, 'STATE', Path(tmp)):
+            config = Path(tmp) / 'config.json'
+            config.write_text(json.dumps(old))
+            with patch.object(ota, 'route_port', side_effect=[51632, 51633]), \
+                 patch.object(ota, 'route_install') as route, \
+                 patch.object(ota, 'healthy', return_value=True), \
+                 patch.object(ota, 'wait_ready', return_value=True):
+                self.assertTrue(ota.promote_managed(new))
+                self.assertEqual(json.loads(config.read_text())['port'], 51633)
+                ota.restore_legacy()
+            self.assertEqual([call.args[1] for call in route.call_args_list], [51633, 51632])
+            self.assertEqual(json.loads(config.read_text()), old)
+
     def test_page_links_icons_served_without_publishing_an_app(self):
         ota = load()
         with tempfile.TemporaryDirectory() as tmp:

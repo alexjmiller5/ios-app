@@ -63,6 +63,13 @@ expiry to `scripts/ota-install.py --retain-until <ISO-8601-with-timezone> <IPA>`
 The existing publisher invocation keeps the temporary 48-hour window.
 `scripts/ota-install.py --withdraw <bundle-id>` removes that bundle's listing
 and downloadable files.
+
+The flake exports the `ota-install` package and the optional Home Manager
+service. Start it with `services.ota-install.enable = true` to verify the
+loopback listener before enabling `publishRoute`. The managed service
+continues serving the same shelf and expires entries even when it is empty.
+For rollback, switch to the staged configuration first, then run
+`ota-install restore-legacy` to restore the saved server and private route.
 - `just run` builds Debug for `IOS_TEST_DESTINATION`, boots that simulator if
   needed, installs and launches the app, and prints `bundle=<id>
   simulator=<udid>` for simulator tooling.
