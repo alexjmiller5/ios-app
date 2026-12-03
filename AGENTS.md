@@ -56,6 +56,13 @@ tree, and can be overridden with `IOS_DERIVED_DATA`.
   prints. Every agent's apps share that page: a new app is appended, a newer
   build replaces its entry, entries expire after 48 h, and the page server
   removes itself once the list is empty.
+
+For an explicitly approved retained build, verify the IPA and its embedded
+targets first. Pass the earliest signing certificate or provisioning profile
+expiry to `scripts/ota-install.py --retain-until <ISO-8601-with-timezone> <IPA>`.
+The existing publisher invocation keeps the temporary 48-hour window.
+`scripts/ota-install.py --withdraw <bundle-id>` removes that bundle's listing
+and downloadable files.
 - `just run` builds Debug for `IOS_TEST_DESTINATION`, boots that simulator if
   needed, installs and launches the app, and prints `bundle=<id>
   simulator=<udid>` for simulator tooling.

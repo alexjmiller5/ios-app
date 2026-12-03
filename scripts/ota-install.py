@@ -5,8 +5,10 @@
 https://<tailnet name>/install/ and prints that URL: the phone opens it in
 Safari (Tailscale connected) and taps Install. Every project and agent on the
 machine shares the page: a new app is appended, a newer build of an app
-already listed replaces its entry, and each entry expires OTA_TTL_HOURS
-(default 48) after it was added. The page server (stdlib http.server behind
+already listed replaces its entry. A specifically approved IPA can be retained
+until its verified signing expiry with --retain-until. Other entries expire
+OTA_TTL_HOURS (default 48) after they are added. Use --withdraw with a bundle
+identifier to remove that app from the page. The page server (stdlib http.server behind
 `tailscale serve`) runs as a transient launchd job from a copy of this script
 in the state dir; it prunes expired entries and, once the list is empty,
 removes its `tailscale serve` path and its launchd job.
@@ -14,13 +16,16 @@ removes its `tailscale serve` path and its launchd job.
 Env: OTA_TTL_HOURS, OTA_HTTPS_PORT (default 443), XDG_STATE_HOME.
 """
 
+import argparse
 import base64
 import fcntl
 import html
 import http.server
 import json
+import math
 import os
 import plistlib
+import re
 import shutil
 import socket
 import subprocess
@@ -29,6 +34,8 @@ import threading
 import time
 import urllib.request
 import zipfile
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 TTL = float(os.environ.get('OTA_TTL_HOURS', '48')) * 3600
@@ -569,9 +576,28 @@ def read_ipa(ipa):
             'title': info.get('CFBundleDisplayName') or info.get('CFBundleName') or info['CFBundleIdentifier']}
 
 
-def add(ipa, www, base, now):
+def valid_bundle(bundle):
+    return re.fullmatch(r'[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*', bundle) is not None
+
+
+def configured_expiry(value):
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.utcoffset() is not None:
+            return parsed.timestamp()
+    except (ValueError, OverflowError, OSError):
+        pass
+    raise argparse.ArgumentTypeError('expected signing expiry as an ISO 8601 date and time with timezone')
+
+
+def add(ipa, www, base, now, *, signing_expiry=None):
     """Publish (or replace) the app's entry; the bundle id is the entry key."""
-    entry = {**read_ipa(ipa), 'added': now, 'expires': now + TTL}
+    expires = now + TTL if signing_expiry is None else signing_expiry
+    if not math.isfinite(expires) or expires <= now:
+        raise ValueError('the IPA retention expiry must be a future time')
+    entry = {**read_ipa(ipa), 'added': now, 'expires': expires}
+    if not valid_bundle(entry['bundle']):
+        raise ValueError('invalid IPA bundle identifier')
     # Plain URLs: iOS ignores an install link whose manifest URL has a query string.
     manifest = {'items': [{
         'assets': [{'kind': 'software-package', 'url': f"{base}/{entry['bundle']}/app.ipa"}],
@@ -587,7 +613,12 @@ def add(ipa, www, base, now):
     if final.exists():
         old = www / f".{entry['bundle']}.old.{os.getpid()}"
         final.rename(old)
-        staging.rename(final)
+        try:
+            staging.rename(final)
+        except OSError:
+            old.rename(final)
+            shutil.rmtree(staging, ignore_errors=True)
+            raise
         shutil.rmtree(old)
     else:
         staging.rename(final)
@@ -607,16 +638,33 @@ def entries(www):
 def prune(www, now):
     removed = []
     for e in entries(www):
-        if now > e['expires']:
-            shutil.rmtree(Path(www) / e['bundle'], ignore_errors=True)
+        if now >= e['expires'] and withdraw(www, e['bundle']):
             removed.append(e['bundle'])
     return removed
+
+
+def withdraw(www, bundle):
+    if not valid_bundle(bundle):
+        raise ValueError('invalid bundle identifier')
+    try:
+        shutil.rmtree(Path(www) / bundle)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@contextmanager
+def shelf_lock(www):
+    with open(Path(www).parent / 'lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
 
 
 def render_index(listed, base):
     sections = ''.join(
         f"<section><h2>{html.escape(e['title'])} {html.escape(e['version'])}"
         f"{' (' + html.escape(e['build']) + ')' if e.get('build') else ''}</h2>"
+        f"<p>Available until {datetime.fromtimestamp(e['expires'], timezone.utc):%Y-%m-%d %H:%M UTC}</p>"
         f"<p><a style=\"{BUTTON}\" href=\"itms-services://?action=download-manifest&amp;"
         f"url={base}/{e['bundle']}/manifest.plist\">Install</a></p></section>"
         for e in listed) or '<p>Nothing to install right now.</p>'
@@ -652,9 +700,25 @@ def make_server(www, base, port):
             if route == '/healthz':
                 return self.send_body('ota-install', 'text/plain')
             if route in ('/', '/index.html'):
-                prune(www, time.time())
-                return self.send_body(render_index(entries(www), base), 'text/html; charset=utf-8')
+                with shelf_lock(www):
+                    prune(www, time.time())
+                    page = render_index(entries(www), base)
+                return self.send_body(page, 'text/html; charset=utf-8')
             return super().do_GET()
+
+        def send_head(self):
+            parts = self.path.split('?', 1)[0].split('/')
+            if (len(parts) == 3 and valid_bundle(parts[1])
+                    and parts[2] in ('manifest.plist', 'app.ipa')):
+                with shelf_lock(www):
+                    try:
+                        entry = json.loads((Path(www) / parts[1] / 'entry.json').read_text())
+                        if entry['bundle'] == parts[1] and time.time() < entry['expires']:
+                            return super().send_head()
+                    except (OSError, ValueError, KeyError, TypeError):
+                        pass
+            self.send_error(404)
+            return None
 
         def list_directory(self, path):
             self.send_error(404)
@@ -685,8 +749,7 @@ def serve(config):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     while True:
         time.sleep(600)
-        with open(STATE / 'lock', 'w') as lock:  # an add waits, then restarts the page
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with shelf_lock(www):  # an add waits, then restarts the page
             prune(www, time.time())
             if not entries(www):
                 subprocess.run([config['tailscale'], 'serve', f"--https={config['https_port']}",
@@ -727,7 +790,7 @@ def ensure_page(tailscale, https_port, base):
                     f"http://127.0.0.1:{config['port']}"], check=True, capture_output=True)
     for _ in range(30):
         try:
-            if urllib.request.urlopen(f'{base}/', timeout=5).status == 200:
+            if urllib.request.urlopen(f'{base}/healthz', timeout=5).read() == b'ota-install':
                 return
         except OSError:
             pass
@@ -738,24 +801,40 @@ def ensure_page(tailscale, https_port, base):
 def main(argv):
     if argv[1:2] == ['serve']:
         return serve(json.loads((STATE / 'config.json').read_text()))
-    if len(argv) != 2:
-        raise SystemExit('usage: ota-install.py <path/to/App.ipa>')
-    ipa = Path(argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('ipa', type=Path, nargs='?')
+    parser.add_argument('--retain-until', type=configured_expiry, metavar='SIGNING-EXPIRY')
+    parser.add_argument('--withdraw', metavar='BUNDLE')
+    args = parser.parse_args(argv[1:])
+    www = STATE / 'www'
+    if args.withdraw:
+        if args.ipa is not None or args.retain_until is not None:
+            parser.error('--withdraw cannot be combined with publication')
+        if not valid_bundle(args.withdraw):
+            parser.error('invalid bundle identifier')
+        if STATE.exists():
+            with shelf_lock(www):
+                withdraw(www, args.withdraw)
+        return
+    ipa = args.ipa
+    if ipa is None:
+        parser.error('an IPA path is required for publication')
     if not ipa.is_file():
         raise SystemExit(f'no such file: {ipa}')
     tailscale = shutil.which('tailscale') or sys.exit('tailscale CLI not found')
     https_port = os.environ.get('OTA_HTTPS_PORT', '443')
     base = tailnet_base(tailscale, https_port)
     STATE.mkdir(parents=True, exist_ok=True)
-    with open(STATE / 'lock', 'w') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        prune(STATE / 'www', time.time())
-        entry = add(ipa, STATE / 'www', base, time.time())
+    with shelf_lock(www):
+        try:
+            entry = add(ipa, www, base, time.time(), signing_expiry=args.retain_until)
+        except ValueError as exc:
+            parser.error(str(exc))
         ensure_page(tailscale, https_port, base)
-    hours = TTL / 3600
     print(f'install page: {base}/')
     print(f"open it in Safari on the phone (tailnet connected) and tap Install - "
-          f"{entry['title']} {entry['version']}, listed for {hours:g}h")
+          f"{entry['title']} {entry['version']}, listed until "
+          f"{datetime.fromtimestamp(entry['expires'], timezone.utc):%Y-%m-%d %H:%M UTC}")
 
 
 if __name__ == '__main__':

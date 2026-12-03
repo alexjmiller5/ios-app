@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -8,6 +9,7 @@ import unittest
 import urllib.request
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location('ota_install', Path(__file__).with_name('ota-install.py'))
 
@@ -83,6 +85,56 @@ class ShelfTests(unittest.TestCase):
         self.assertFalse((self.www / 'com.example.old').exists())
         self.assertEqual([e['bundle'] for e in self.ota.entries(self.www)], ['com.example.new'])
 
+    def test_approved_expiry_replaces_default_ttl_for_one_bundle(self):
+        original = self.add(bundle='com.example.original')
+        ipa = make_ipa(self.tmp / 'approved.ipa', version='1.2')
+        expiry = 1000 + 3 * self.ota.TTL
+        approved = self.ota.add(ipa, self.www, self.base, 1000, signing_expiry=expiry)
+        self.assertEqual(approved['expires'], expiry)
+        self.assertIn('1970-01-07 00:16 UTC', self.ota.render_index([approved], self.base))
+        self.ota.prune(self.www, original['expires'])
+        self.assertEqual([e['bundle'] for e in self.ota.entries(self.www)], ['com.example.app'])
+
+    def test_bad_expiry_keeps_the_existing_approved_artifact(self):
+        existing = self.add(version='1.2')
+        ipa = make_ipa(self.tmp / 'replacement.ipa', version='1.3')
+        for expiry in (999, 1000, float('nan'), float('inf')):
+            with self.subTest(expiry=expiry), self.assertRaises(ValueError):
+                self.ota.add(ipa, self.www, self.base, 1000, signing_expiry=expiry)
+        self.assertEqual(self.ota.entries(self.www), [existing])
+
+    def test_configured_expiry_requires_an_explicit_timezone(self):
+        self.assertEqual(self.ota.configured_expiry('1970-01-02T03:00:00+03:00'), 86400)
+        for expiry in ('1970-01-02', '1970-01-02T00:00:00', 'invalid'):
+            with self.subTest(expiry=expiry), self.assertRaises(argparse.ArgumentTypeError):
+                self.ota.configured_expiry(expiry)
+
+    def test_withdraw_removes_only_the_named_bundle(self):
+        self.add(bundle='com.example.other')
+        self.add()
+        self.assertTrue(self.ota.withdraw(self.www, 'com.example.app'))
+        self.assertFalse(self.ota.withdraw(self.www, 'com.example.app'))
+        with self.assertRaises(ValueError):
+            self.ota.withdraw(self.www, '../other')
+        self.assertEqual([e['bundle'] for e in self.ota.entries(self.www)], ['com.example.other'])
+
+    def test_failed_replacement_rolls_back_the_published_artifact(self):
+        existing = self.add(version='1.2')
+        rename = Path.rename
+        moves = 0
+
+        def fail_publish_once(path, target):
+            nonlocal moves
+            moves += 1
+            if moves == 2:
+                raise OSError('fixture failed to publish')
+            return rename(path, target)
+
+        with patch.object(Path, 'rename', fail_publish_once), self.assertRaises(OSError):
+            self.add(version='1.3')
+        self.assertEqual(self.ota.entries(self.www), [existing])
+        self.assertEqual([p.name for p in self.www.iterdir()], ['com.example.app'])
+
     def test_rejects_a_file_that_is_not_an_ipa(self):
         bogus = self.tmp / 'bogus.ipa'
         with zipfile.ZipFile(bogus, 'w') as z:
@@ -135,6 +187,14 @@ class ServerTests(unittest.TestCase):
         url = f'http://127.0.0.1:{server.server_address[1]}'
         try:
             self.assertEqual(urllib.request.urlopen(f'{url}/healthz').read(), b'ota-install')
+            for asset in ('manifest.plist', 'app.ipa'):
+                for method in ('GET', 'HEAD'):
+                    request = urllib.request.Request(f'{url}/com.example.app/{asset}', method=method)
+                    with self.subTest(asset=asset, method=method):
+                        with self.assertRaises(urllib.error.HTTPError) as error:
+                            urllib.request.urlopen(request)
+                        with error.exception as response:
+                            self.assertEqual(response.code, 404)
             self.assertIn(b'Nothing to install', urllib.request.urlopen(f'{url}/').read())
             ota.add(make_ipa(tmp / 'b.ipa', name='Fresh'), www, base, ota.time.time())
             self.assertIn(b'Fresh', urllib.request.urlopen(f'{url}/').read())
