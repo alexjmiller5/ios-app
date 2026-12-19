@@ -82,16 +82,12 @@ manifest and IPA version/build before declaring delivery complete.
 fails on networks that isolate clients (train, hotel, guest Wi-Fi) or when
 the phone is somewhere else. Two ways through, the owner picks:
 
-- **Tailnet install link**: `just ota` adds `build/<App>.ipa` to this
-  machine's install page, `https://<tailnet name>/install/`, and prints that
-  URL. Open it in Safari on the phone (Tailscale connected), tap Install.
-  Works on any network, including cellular; needs an Ad Hoc `.ipa` (from
-  `just deploy`), HTTPS certificates enabled on the tailnet, and one tap.
-  One page lists every app published on the machine: a newer build of an
-  app replaces its entry, entries expire after `OTA_TTL_HOURS` (default 48),
-  and the page server (a transient launchd job behind `tailscale serve`,
-  state in `$XDG_STATE_HOME/ota-install`) removes itself when the list is
-  empty. `OTA_HTTPS_PORT` (default 443) picks the tailnet HTTPS port.
+- **Install page**: `just ota` uploads `build/<App>.ipa` to the shared cloud
+  install page and prints its URL. Open it in Safari on the phone (signed in
+  through Cloudflare Access), tap Install. Works on any network; needs an Ad
+  Hoc `.ipa` (from `just deploy`) and this caller's Access service token in
+  `OTA_ACCESS_CLIENT_ID`/`OTA_ACCESS_CLIENT_SECRET` or `OTA_ACCESS_COMMAND`.
+  A newer build of an app replaces its entry; entries expire after 48 h.
 - **Cable**: plug the phone into the Mac it is paired to and run the install
   command the failed recipe printed.
 

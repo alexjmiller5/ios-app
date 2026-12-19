@@ -1,5 +1,5 @@
 {
-  description = "Shared private iOS OTA install page";
+  description = "iOS app template; exports the ota-install client for the cloud install page";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
 
   outputs =

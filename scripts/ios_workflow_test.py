@@ -12,7 +12,7 @@ class WorkflowTests(unittest.TestCase):
             (root / 'scripts').mkdir()
             (root / 'bin').mkdir()
             (root / 'App.ipa').touch()
-            upload = root / 'scripts/ota-install.py'
+            upload = root / 'bin/ota-install'  # the recipe prefers an installed client
             upload.write_text(
                 '#!/usr/bin/env python3\nimport os, pathlib, sys\n'
                 'with pathlib.Path(os.environ["EVENTS"]).open("a") as log: log.write("upload\\n")\n'

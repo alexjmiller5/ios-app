@@ -48,14 +48,13 @@ tree, and can be overridden with `IOS_DERIVED_DATA`.
 - Install order: local network first (`devicectl`, direct or through
   `IOS_INSTALL_HOST`). When that fails because the phone is unreachable, do
   not pick a fallback yourself: ask the owner whether they prefer the
-  **tailnet install link** (`just ota`, one tap on the phone, any network,
-  needs the `.ipa` from `just deploy`) or the **cable** (they plug the phone
-  into the paired Mac, then the printed install command runs). `just ota`
-  adds the app to the machine's one shared install page
-  (`https://<tailnet name>/install/`) and returns; give the owner the URL it
-  prints. Every agent's apps share that page: a new app is appended, a newer
-  build replaces its entry, entries expire after 48 h, and the page server
-  removes itself once the list is empty.
+  **install page** (`just ota`, one tap on the phone, any network, needs the
+  `.ipa` from `just deploy`) or the **cable** (they plug the phone into the
+  paired Mac, then the printed install command runs). `just ota` uploads the
+  app to the shared cloud install page (the Install Page project, behind
+  Cloudflare Access) and returns; give the owner the URL it prints. Every
+  app shares that page: a newer build replaces its entry and entries expire
+  after 48 h.
 
 For an explicitly approved retained build, verify the IPA and its embedded
 targets first. Pass the earliest signing certificate or provisioning profile
@@ -64,23 +63,19 @@ The existing publisher invocation keeps the temporary 48-hour window.
 `scripts/ota-install.py --withdraw <bundle-id>` removes that bundle's listing
 and downloadable files.
 
-The flake exports the `ota-install` package and the optional Home Manager
-service. Start it with `services.ota-install.enable = true` to verify the
-loopback listener before enabling `publishRoute`. The managed service
-continues serving the same shelf and expires entries even when it is empty.
-For rollback, switch to the staged configuration first, then run
-`ota-install restore-legacy` to restore the saved server and private route.
+The client authenticates with its caller's own Access service token:
+`OTA_ACCESS_CLIENT_ID` + `OTA_ACCESS_CLIENT_SECRET`, or `OTA_ACCESS_COMMAND`
+printing both on two lines; `OTA_URL` selects another deployment. The flake
+exports the `ota-install` package and a Home Manager module
+(`programs.ota-install` with `url` and `accessCommand`) that installs a
+configured wrapper; `just ota` prefers it when it is on PATH.
 - `just run` builds Debug for `IOS_TEST_DESTINATION`, boots that simulator if
   needed, installs and launches the app, and prints `bundle=<id>
   simulator=<udid>` for simulator tooling.
 - `just logs` requires `IOS_DEVICE_ID`. Device logs are readable only when the
   installed build and profile permit them.
 
-The shared install page ships its own phone-and-download favicon and opaque
-home-screen icons. The SVG master and its rendered PNG sizes are embedded in
-`scripts/ota-install.py`, so the installed publisher remains self-contained.
-Keep icon links under the supplied base URL, including the `/install` prefix,
-and verify them with `python3 -B scripts/ota_install_test.py`.
+Test the client with `python3 -B scripts/ota_install_test.py`.
 
 ## Iterate locally, CI after the owner confirms
 

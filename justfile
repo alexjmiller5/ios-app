@@ -76,7 +76,7 @@ _install artifact:
     : "${IOS_DEVICE_ID:?Set IOS_DEVICE_ID to an enrolled device identifier}"
     artifact="$(cd "$(dirname "{{artifact}}")" && pwd)/$(basename "{{artifact}}")"
     case "$artifact" in
-      *.ipa) python3 scripts/ota-install.py "$artifact" ;;
+      *.ipa) "$(command -v ota-install || echo scripts/ota-install.py)" "$artifact" ;;
     esac
     cmd="xcrun devicectl device install app --device $IOS_DEVICE_ID"
     if [ -z "{{install_host}}" ]; then
@@ -89,7 +89,7 @@ _install artifact:
     echo "install failed: the phone is not reachable over the local network"
     echo "artifact: $artifact"
     echo "ask the owner which they prefer:"
-    echo "  tailnet  just ota   (an .ipa from just deploy: install link, one tap, any network)"
+    echo "  page     just ota   (an .ipa from just deploy: cloud install page, one tap, any network)"
     echo "  cable    plug the phone into the paired Mac, then: $cmd '$artifact'"
     exit 1
 
@@ -150,10 +150,10 @@ deploy: gen
     echo "wrote build/{{app}}.ipa"
     just _install "build/{{app}}.ipa"
 
-# Add build/<App>.ipa to this machine's shared tailnet install page
-# (https://<tailnet name>/install/; listed OTA_TTL_HOURS, default 48).
+# Add build/<App>.ipa to the shared cloud install page (listed 48 h). Prefers the
+# installed, configured ota-install; the script reads OTA_ACCESS_* from the env.
 ota:
-    ./scripts/ota-install.py "build/{{app}}.ipa"
+    "$(command -v ota-install || echo scripts/ota-install.py)" "build/{{app}}.ipa"
 
 # Collect five minutes of logs from an enrolled device.
 logs:

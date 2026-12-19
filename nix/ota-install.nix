@@ -6,57 +6,34 @@ self:
   ...
 }:
 let
-  cfg = config.services.ota-install;
+  cfg = config.programs.ota-install;
+  base = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  wrapped = pkgs.writeShellApplication {
+    name = "ota-install";
+    text = ''
+      ${lib.optionalString (cfg.url != null) "export OTA_URL=${lib.escapeShellArg cfg.url}"}
+      ${lib.optionalString (
+        cfg.accessCommand != null
+      ) "export OTA_ACCESS_COMMAND=${lib.escapeShellArg cfg.accessCommand}"}
+      exec ${lib.getExe base} "$@"
+    '';
+  };
 in
 {
-  options.services.ota-install = {
-    enable = lib.mkEnableOption "the shared private iOS OTA install page";
-    port = lib.mkOption {
-      type = lib.types.port;
-      default = 51633;
-      description = "Loopback port for the managed install page.";
+  options.programs.ota-install = {
+    enable = lib.mkEnableOption "the ota-install client for the cloud iOS install page";
+    url = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Install page deployment; null uses the client's default.";
     };
-    httpsPort = lib.mkOption {
-      type = lib.types.port;
-      default = 443;
-      description = "HTTPS port for the private Tailscale Serve route.";
+    accessCommand = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "my-secret-tool read ota-id && my-secret-tool read ota-secret";
+      description = "Shell command printing this caller's Access service token client id and secret on two lines.";
     };
-    tailscale = lib.mkOption {
-      type = lib.types.str;
-      default = "tailscale";
-      description = "Path to the host's Tailscale CLI.";
-    };
-    publishRoute = lib.mkEnableOption "routing the private /install path to the managed server";
   };
 
-  config = lib.mkIf cfg.enable {
-    home.packages = [ self.packages.${pkgs.stdenv.hostPlatform.system}.default ];
-    launchd.agents.ota-install-managed = {
-      enable = true;
-      config = {
-        Label = "ota-install.managed";
-        ProgramArguments =
-          [
-            (lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.default)
-            "serve-managed"
-            "--port"
-            (toString cfg.port)
-            "--https-port"
-            (toString cfg.httpsPort)
-            "--tailscale"
-            cfg.tailscale
-          ]
-          ++ lib.optional cfg.publishRoute "--publish-route";
-        EnvironmentVariables = {
-          XDG_STATE_HOME = config.xdg.stateHome;
-          PATH = "/run/current-system/sw/bin:/usr/bin:/bin";
-        };
-        StandardOutPath = "${config.xdg.stateHome}/ota-install-managed.log";
-        StandardErrorPath = "${config.xdg.stateHome}/ota-install-managed.log";
-        RunAtLoad = true;
-        KeepAlive = true;
-        ThrottleInterval = 10;
-      };
-    };
-  };
+  config = lib.mkIf cfg.enable { home.packages = [ wrapped ]; };
 }
